@@ -1,0 +1,921 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Heart to Image Vector Morph</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Great+Vibes&family=Plus+Jakarta+Sans:wght@400;600&display=swap" rel="stylesheet" />
+  <style>
+    /* Global reset for full-bleed viewport rendering */
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 45%, #190a15 0%, #09060d 55%, #040307 100%);
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    #morph-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      touch-action: none;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="morph-canvas"></canvas>
+
+  <!-- Offscreen canvas for sampling pixels from the local image -->
+  <canvas id="sample-canvas" style="display: none;"></canvas>
+
+  <script>
+    /**
+     * ============================================================================
+     * CONFIGURATION: Set your local image path here (e.g., './my-photo.jpg' or 'assets/portrait.png')
+     * ============================================================================
+     */
+    const LOCAL_IMAGE_PATH = './photo.jpg';
+
+    // Optional fallback photo if './photo.jpg' hasn't been placed in the folder yet
+    const FALLBACK_DEMO_PHOTO =
+      'https://upload.wikimedia.org/wikipedia/commons/thumb/8/86/Salman_Khan_at_Renault_Star_Guild_Awards.jpg/480px-Salman_Khan_at_Renault_Star_Guild_Awards.jpg';
+
+    const canvas = document.getElementById('morph-canvas');
+    const ctx = canvas.getContext('2d');
+    const sampleCanvas = document.getElementById('sample-canvas');
+    const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+
+    let width = window.innerWidth;
+    let height = window.innerHeight;
+    let isMobile = width < 640;
+    let isCompactScreen = width <= 390;
+
+    // Animation sequence phases:
+    // 'birthday' (9s) -> 'small-hearts' (3.5s) -> 'heart-zoom' (3.8s) -> 'image' (4.5s)
+    let currentPhase = 'birthday';
+    let phaseStartTime = performance.now();
+    let phaseTimers = [];
+
+    // Particle & celebratory elements
+    let particles = [];
+    let bgHearts = [];
+    let skyShots = [];
+    let sparks = [];
+    let candles = [];
+    let loadedImage = null;
+    let heartFloatClock = 0;
+
+    // Interactive pointer ripple
+    const pointer = {
+      x: -9999,
+      y: -9999,
+      radius: isMobile ? 55 : 85,
+    };
+
+    // Helper: Parse rgb(r, g, b) into numeric components
+    function parseRgb(str) {
+      const m = str.match(/\d+/g);
+      return m ? [Number(m[0]), Number(m[1]), Number(m[2])] : [244, 63, 94];
+    }
+
+    // Helper: Linear interpolation
+    function lerp(a, b, t) {
+      return a + (b - a) * t;
+    }
+
+    // Helper: Smoothstep easing
+    function smoothstep(edge0, edge1, x) {
+      const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+      return t * t * (3 - 2 * t);
+    }
+
+    /**
+     * Ambient small floating hearts drifting upward in the background
+     */
+    class FloatingBgHeart {
+      constructor(initialRandomY = true) {
+        this.reset(initialRandomY);
+      }
+
+      reset(initialRandomY = false) {
+        this.x = Math.random() * width;
+        this.y = initialRandomY ? Math.random() * height : height + 20 + Math.random() * 60;
+        this.size = (isMobile ? 6 : 8) + Math.random() * (isMobile ? 10 : 14);
+        this.speedY = 0.35 + Math.random() * 0.75;
+        this.swayAmp = 12 + Math.random() * 24;
+        this.swayFreq = 0.008 + Math.random() * 0.012;
+        this.phase = Math.random() * Math.PI * 2;
+        this.alpha = 0.14 + Math.random() * 0.28;
+        const palette = [
+          '244, 63, 94',   // Rose-500
+          '225, 29, 72',   // Rose-600
+          '251, 113, 133', // Rose-400
+          '251, 191, 36',  // Warm Gold
+        ];
+        this.rgb = palette[Math.floor(Math.random() * palette.length)];
+      }
+
+      update() {
+        this.y -= this.speedY;
+        this.phase += this.swayFreq;
+        this.currentX = this.x + Math.sin(this.phase) * this.swayAmp;
+
+        if (this.y < -40) {
+          this.reset(false);
+        }
+      }
+
+      draw() {
+        const s = this.size;
+        const x = this.currentX;
+        const y = this.y;
+
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(Math.sin(this.phase) * 0.18);
+        ctx.beginPath();
+        ctx.moveTo(0, s * 0.3);
+        ctx.bezierCurveTo(-s * 0.6, -s * 0.25, -s * 1.1, s * 0.35, 0, s * 1.05);
+        ctx.bezierCurveTo(s * 1.1, s * 0.35, s * 0.6, -s * 0.25, 0, s * 0.3);
+        ctx.closePath();
+        ctx.fillStyle = `rgba(${this.rgb}, ${this.alpha})`;
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    /**
+     * Gentle Background Sky Shot: Ascending luminous comet trail that fades softly at its apex
+     * during the Happy Birthday wish phase (no firecracker explosions)
+     */
+    class SkyShot {
+      constructor() {
+        // Launch from outer background lanes so the central birthday text stays super legible
+        const sideBias = Math.random() < 0.5 ? 0.08 + Math.random() * 0.26 : 0.66 + Math.random() * 0.26;
+        this.x = width * sideBias;
+        this.y = height + 8;
+        this.targetY = height * (0.14 + Math.random() * 0.28);
+        this.speed = (isMobile ? 5.2 : 6.6) + Math.random() * 2.2;
+        this.angle = -Math.PI / 2 + (Math.random() - 0.5) * 0.18;
+        this.vx = Math.cos(this.angle) * this.speed;
+        this.vy = Math.sin(this.angle) * this.speed;
+        this.trail = [];
+        const skyPalette = [
+          [253, 224, 71],  // Soft Champagne Gold
+          [251, 113, 133], // Pastel Rose
+          [125, 211, 252], // Celestial Sky Blue
+          [216, 180, 254], // Soft Lavender
+          [254, 240, 138], // Warm Starlight
+        ];
+        this.rgb = skyPalette[Math.floor(Math.random() * skyPalette.length)];
+        this.bloomed = false;
+      }
+
+      update() {
+        this.trail.push({ x: this.x, y: this.y });
+        if (this.trail.length > 14) this.trail.shift();
+
+        this.x += this.vx;
+        this.y += this.vy;
+        this.vy += 0.055; // Gentle gravity arc
+
+        if (this.vy >= -0.6 || this.y <= this.targetY) {
+          this.bloomed = true;
+          this.bloom();
+        }
+      }
+
+      bloom() {
+        // Gentle fading shimmer at apex (no firecracker explosion bursts)
+        for (let i = 0; i < 6; i++) {
+          const angle = (Math.PI * 2 * i) / 6;
+          sparks.push({
+            x: this.x,
+            y: this.y,
+            vx: Math.cos(angle) * 0.45,
+            vy: Math.sin(angle) * 0.45,
+            alpha: 0.55,
+            decay: 0.025,
+            gravity: 0.01,
+            rgb: this.rgb,
+            size: isMobile ? 1.4 : 1.8,
+            isSkyStar: true,
+          });
+        }
+      }
+
+      draw() {
+        for (let i = 0; i < this.trail.length; i++) {
+          const t = this.trail[i];
+          const ratio = i / this.trail.length;
+          const a = ratio * 0.65;
+          ctx.fillStyle = `rgba(${this.rgb[0]}, ${this.rgb[1]}, ${this.rgb[2]}, ${a})`;
+          ctx.beginPath();
+          ctx.arc(t.x, t.y, (isMobile ? 1.1 : 1.5) + ratio * 1.1, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Glowing comet head
+        ctx.fillStyle = `rgba(255, 255, 255, 0.85)`;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, isMobile ? 2.0 : 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    /**
+     * Responsive Glowing Birthday Candles arranged neatly along the bottom edge
+     */
+    function initCandles() {
+      const count = isCompactScreen ? 5 : isMobile ? 6 : 9;
+      candles = [];
+      const horizontalMargin = isMobile ? 28 : 64;
+      const span = Math.min(width - horizontalMargin * 2, isMobile ? 320 : 560);
+      const startX = width / 2 - span / 2;
+      const step = count > 1 ? span / (count - 1) : 0;
+      const colors = ['#f43f5e', '#fbbf24', '#ec4899', '#38bdf8', '#a855f7'];
+      const bottomPad = isCompactScreen ? 14 : isMobile ? 18 : 26;
+
+      for (let i = 0; i < count; i++) {
+        candles.push({
+          x: startX + i * step,
+          y: height - bottomPad,
+          h: (isCompactScreen ? 32 : isMobile ? 38 : 54) + (i % 2) * (isMobile ? 7 : 10),
+          w: isCompactScreen ? 7 : isMobile ? 8 : 11,
+          color: colors[i % colors.length],
+          flickerPhase: Math.random() * Math.PI * 2,
+        });
+      }
+    }
+
+    function drawCandles(alpha, clock) {
+      if (alpha <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      for (let i = 0; i < candles.length; i++) {
+        const c = candles[i];
+        const topY = c.y - c.h;
+
+        // Warm ambient halo around candle flame
+        const flicker = Math.sin(clock * 9 + c.flickerPhase) * (isMobile ? 1.6 : 2.2);
+        const flameY = topY - (isMobile ? 9 : 11);
+        const glowRadius = isCompactScreen ? 24 : isMobile ? 30 : 46;
+        const glow = ctx.createRadialGradient(c.x + flicker * 0.4, flameY, 2, c.x, flameY, glowRadius);
+        glow.addColorStop(0, 'rgba(255, 225, 130, 0.42)');
+        glow.addColorStop(0.5, 'rgba(251, 146, 60, 0.14)');
+        glow.addColorStop(1, 'rgba(251, 146, 60, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(c.x, flameY, glowRadius, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Candle wax body
+        const bodyGrad = ctx.createLinearGradient(c.x - c.w / 2, topY, c.x + c.w / 2, c.y);
+        bodyGrad.addColorStop(0, c.color);
+        bodyGrad.addColorStop(1, '#1e1b2e');
+        ctx.fillStyle = bodyGrad;
+        ctx.beginPath();
+        ctx.roundRect(c.x - c.w / 2, topY, c.w, c.h, [4, 4, 2, 2]);
+        ctx.fill();
+
+        // Diagonal festive stripe
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.lineWidth = isMobile ? 1.2 : 1.5;
+        ctx.beginPath();
+        ctx.moveTo(c.x - c.w / 2 + 1, topY + 10);
+        ctx.lineTo(c.x + c.w / 2 - 1, topY + 5);
+        ctx.moveTo(c.x - c.w / 2 + 1, topY + 21);
+        ctx.lineTo(c.x + c.w / 2 - 1, topY + 16);
+        ctx.stroke();
+
+        // Wick
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(c.x, topY);
+        ctx.lineTo(c.x + flicker * 0.15, topY - 4);
+        ctx.stroke();
+
+        // Outer teardrop flame
+        const flameHalfW = isCompactScreen ? 4.5 : isMobile ? 5 : 6;
+        const flameTip = isCompactScreen ? 8.5 : isMobile ? 9.5 : 11;
+        ctx.fillStyle = '#fb923c';
+        ctx.beginPath();
+        ctx.moveTo(c.x, topY - 3);
+        ctx.quadraticCurveTo(c.x - flameHalfW, flameY, c.x + flicker * 0.45, flameY - flameTip);
+        ctx.quadraticCurveTo(c.x + flameHalfW, flameY, c.x, topY - 3);
+        ctx.fill();
+
+        // Inner bright white-gold core
+        ctx.fillStyle = '#fef08a';
+        ctx.beginPath();
+        ctx.moveTo(c.x, topY - 4);
+        ctx.quadraticCurveTo(c.x - flameHalfW * 0.5, flameY + 1, c.x + flicker * 0.3, flameY - flameTip * 0.55);
+        ctx.quadraticCurveTo(c.x + flameHalfW * 0.5, flameY + 1, c.x, topY - 4);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    /**
+     * Draws the responsive glowing "Happy Birthday!" greeting during Phase 0 (9 seconds)
+     */
+    function drawBirthdayWishOverlay(elapsedMs) {
+      const fadeIn = smoothstep(0, 900, elapsedMs);
+      const fadeOut = 1 - smoothstep(7900, 9000, elapsedMs);
+      const alpha = fadeIn * fadeOut;
+
+      drawCandles(alpha, elapsedMs * 0.001);
+
+      if (alpha <= 0.01) return;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      const cx = width / 2;
+      const cy = isMobile ? height * 0.42 : height * 0.44;
+      const scalePop = 0.9 + 0.1 * fadeIn;
+
+      // Soft warm backdrop glow behind the typography
+      const radial = ctx.createRadialGradient(cx, cy, 10, cx, cy, Math.min(width, height) * 0.44);
+      radial.addColorStop(0, 'rgba(251, 191, 36, 0.22)');
+      radial.addColorStop(0.55, 'rgba(244, 63, 94, 0.12)');
+      radial.addColorStop(1, 'rgba(244, 63, 94, 0)');
+      ctx.fillStyle = radial;
+      ctx.fillRect(0, 0, width, height);
+
+      ctx.translate(cx, cy);
+      ctx.scale(scalePop, scalePop);
+
+      // Responsive Calligraphic Main Title constrained safely within viewport width
+      const maxTitleWidth = width * 0.88;
+      let titleSize = isCompactScreen
+        ? Math.min(width * 0.165, 54)
+        : isMobile
+        ? Math.min(width * 0.165, 66)
+        : Math.min(width * 0.11, 118);
+
+      ctx.font = `400 ${titleSize}px 'Great Vibes', Georgia, cursive`;
+      const measuredTitleW = ctx.measureText('Happy Birthday!').width;
+      if (measuredTitleW > maxTitleWidth) {
+        titleSize = Math.floor(titleSize * (maxTitleWidth / measuredTitleW));
+        ctx.font = `400 ${titleSize}px 'Great Vibes', Georgia, cursive`;
+      }
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      const textGrad = ctx.createLinearGradient(-maxTitleWidth / 2, -40, maxTitleWidth / 2, 40);
+      textGrad.addColorStop(0, '#fde68a');
+      textGrad.addColorStop(0.35, '#ffffff');
+      textGrad.addColorStop(0.7, '#fda4af');
+      textGrad.addColorStop(1, '#fbbf24');
+
+      ctx.shadowColor = 'rgba(244, 63, 94, 0.85)';
+      ctx.shadowBlur = isMobile ? 18 : 26;
+      ctx.fillStyle = textGrad;
+      ctx.fillText('Happy Birthday!', 0, -12);
+
+      // Responsive Subtitle constrained to fit small screens without clipping
+      const subText = '✨ Wishing you love, joy & endless magic ✨';
+      let subSize = isCompactScreen ? 11.5 : isMobile ? 13 : 17;
+      ctx.font = `600 ${subSize}px 'Plus Jakarta Sans', system-ui, sans-serif`;
+      const measuredSubW = ctx.measureText(subText).width;
+      if (measuredSubW > maxTitleWidth) {
+        subSize = Math.max(10, Math.floor(subSize * (maxTitleWidth / measuredSubW)));
+        ctx.font = `600 ${subSize}px 'Plus Jakarta Sans', system-ui, sans-serif`;
+      }
+
+      ctx.shadowColor = 'rgba(251, 191, 36, 0.6)';
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = 'rgba(254, 243, 199, 0.92)';
+      ctx.fillText(subText, 0, titleSize * 0.56);
+
+      ctx.restore();
+    }
+
+    /**
+     * Individual vector element that remains hidden during the birthday greeting,
+     * gathers into small floating hearts, zooms in/out as one central heart,
+     * and morphs into the full-screen image.
+     */
+    class MorphElement {
+      constructor(imgX, imgY, imgColor, size) {
+        this.imgX = imgX;
+        this.imgY = imgY;
+        this.imgColor = imgColor;
+        this.imgRgb = parseRgb(imgColor);
+
+        // Big central heart target (assigned right after creation)
+        this.heartX = width / 2;
+        this.heartY = height / 2;
+        this.heartColor = '#f43f5e';
+        this.heartRgb = [244, 63, 94];
+
+        // Small scattered heart target
+        this.smallHeartX = width / 2;
+        this.smallHeartY = height / 2;
+        this.smallHeartCluster = 0;
+
+        // Spawn coordinates around the outer perimeter so particles emerge cleanly after the birthday wish
+        const spawnAngle = Math.random() * Math.PI * 2;
+        const spawnDist = Math.max(width, height) * (0.55 + Math.random() * 0.25);
+        this.x = width / 2 + Math.cos(spawnAngle) * spawnDist;
+        this.y = height / 2 + Math.sin(spawnAngle) * spawnDist;
+        this.vx = 0;
+        this.vy = 0;
+        this.size = size;
+        this.baseEase = 0.032 + Math.random() * 0.012;
+        this.friction = 0.87;
+        this.activeRgb = [244, 63, 94];
+        this.alpha = 0;
+      }
+
+      update(floatOffsetX, floatOffsetY, beatScale, phaseElapsedMs) {
+        if (currentPhase === 'birthday') {
+          // Keep image vector particles completely hidden during the Happy Birthday wish
+          this.alpha = 0;
+          return;
+        }
+
+        // Fade particles in smoothly once the small-hearts phase begins
+        this.alpha = Math.min(1, this.alpha + 0.035);
+
+        let tx, ty;
+        let ease = this.baseEase;
+        let friction = this.friction;
+        let targetRgb = this.heartRgb;
+
+        if (currentPhase === 'small-hearts') {
+          // Slowly coalesce into a constellation of small floating 3D red hearts
+          const progress = Math.min(1, phaseElapsedMs / 3500);
+          const clusterPhase = this.smallHeartCluster * 1.3;
+          const bobX = Math.sin(heartFloatClock * 0.85 + clusterPhase) * (isMobile ? 7 : 12);
+          const bobY = Math.cos(heartFloatClock * 1.05 + clusterPhase) * (isMobile ? 9 : 14);
+          tx = this.smallHeartX + bobX;
+          ty = this.smallHeartY + bobY;
+          ease = 0.012 + progress * 0.026;
+          friction = 0.87;
+          targetRgb = this.heartRgb;
+        } else if (currentPhase === 'heart-zoom') {
+          // Merge small hearts into one central heart that slowly zooms in, then zooms out
+          const zoomProgress = Math.min(1, phaseElapsedMs / 3800);
+          let zoomScale;
+          if (zoomProgress < 0.52) {
+            // Smoothly zoom IN from small (0.48x) to large (1.52x)
+            const t = smoothstep(0, 0.52, zoomProgress);
+            zoomScale = lerp(0.48, 1.52, t);
+          } else {
+            // Smoothly zoom OUT from large (1.52x) back to balanced (0.94x)
+            const t = smoothstep(0.52, 1.0, zoomProgress);
+            zoomScale = lerp(1.52, 0.94, t);
+          }
+
+          const cx = width / 2;
+          const cy = height / 2;
+          const totalScale = zoomScale * beatScale;
+          tx = cx + (this.heartX - cx) * totalScale + floatOffsetX;
+          ty = cy + (this.heartY - cy) * totalScale + floatOffsetY;
+          ease = 0.036;
+          friction = 0.85;
+          targetRgb = this.heartRgb;
+        } else {
+          // Slow, gradual vector transformation from the zoomed-out heart into the full-screen image
+          tx = this.imgX;
+          ty = this.imgY;
+          const slowProgress = Math.min(1, phaseElapsedMs / 4500);
+          ease = 0.008 + slowProgress * 0.032;
+          friction = 0.88 - slowProgress * 0.04;
+          targetRgb = this.imgRgb;
+        }
+
+        // Smooth color blending
+        this.activeRgb[0] += (targetRgb[0] - this.activeRgb[0]) * 0.065;
+        this.activeRgb[1] += (targetRgb[1] - this.activeRgb[1]) * 0.065;
+        this.activeRgb[2] += (targetRgb[2] - this.activeRgb[2]) * 0.065;
+
+        // Pointer / touch gentle repulsion
+        const dx = this.x - pointer.x;
+        const dy = this.y - pointer.y;
+        const distSq = dx * dx + dy * dy;
+        const rSq = pointer.radius * pointer.radius;
+
+        if (distSq < rSq && distSq > 0.01) {
+          const dist = Math.sqrt(distSq);
+          const force = (pointer.radius - dist) / pointer.radius;
+          const push = force * 6.5;
+          this.vx += (dx / dist) * push;
+          this.vy += (dy / dist) * push;
+        }
+
+        // Smooth spring toward active target
+        this.vx += (tx - this.x) * ease;
+        this.vy += (ty - this.y) * ease;
+        this.vx *= friction;
+        this.vy *= friction;
+
+        this.x += this.vx;
+        this.y += this.vy;
+      }
+
+      draw() {
+        if (this.alpha <= 0.01) return;
+        const r = Math.round(this.activeRgb[0]);
+        const g = Math.round(this.activeRgb[1]);
+        const b = Math.round(this.activeRgb[2]);
+        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${this.alpha})`;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    /**
+     * Initializes ambient background floating hearts
+     */
+    function initBackgroundHearts() {
+      const count = isMobile ? 18 : 34;
+      bgHearts = [];
+      for (let i = 0; i < count; i++) {
+        bgHearts.push(new FloatingBgHeart(true));
+      }
+    }
+
+    /**
+     * Maps vector elements onto:
+     * 1) Multiple small floating 3D-shaded red hearts (for the 'small-hearts' phase)
+     * 2) One large 3D-shaded central heart (for the 'heart-zoom' phase)
+     */
+    function assignHeartTargets() {
+      if (!particles.length) return;
+      const cx = width / 2;
+      const cy = height / 2;
+      const bigHeartScale = Math.min(width, height) * (isMobile ? 0.025 : 0.026);
+
+      // Define cluster centers for the small hearts constellation
+      const smallClusters = isMobile
+        ? [
+            { x: width * 0.28, y: height * 0.28, s: 0.0068 },
+            { x: width * 0.72, y: height * 0.30, s: 0.0065 },
+            { x: width * 0.50, y: height * 0.48, s: 0.0078 },
+            { x: width * 0.26, y: height * 0.68, s: 0.0065 },
+            { x: width * 0.74, y: height * 0.70, s: 0.0068 },
+          ]
+        : [
+            { x: width * 0.22, y: height * 0.28, s: 0.0065 },
+            { x: width * 0.50, y: height * 0.24, s: 0.0062 },
+            { x: width * 0.78, y: height * 0.28, s: 0.0065 },
+            { x: width * 0.34, y: height * 0.52, s: 0.0074 },
+            { x: width * 0.66, y: height * 0.52, s: 0.0074 },
+            { x: width * 0.24, y: height * 0.75, s: 0.0062 },
+            { x: width * 0.50, y: height * 0.78, s: 0.0068 },
+            { x: width * 0.76, y: height * 0.75, s: 0.0062 },
+          ];
+
+      for (let i = 0; i < particles.length; i++) {
+        const t = Math.random() * Math.PI * 2;
+        const r = Math.pow(Math.random(), 0.46);
+
+        const hx = 16 * Math.pow(Math.sin(t), 3);
+        const hy = -(
+          13 * Math.cos(t) -
+          5 * Math.cos(2 * t) -
+          2 * Math.cos(3 * t) -
+          Math.cos(4 * t)
+        );
+
+        // Large central heart coordinates
+        particles[i].heartX = cx + hx * r * bigHeartScale;
+        particles[i].heartY = cy + (hy - 1.5) * r * bigHeartScale;
+
+        // Small heart cluster coordinates
+        const clusterIdx = i % smallClusters.length;
+        const cl = smallClusters[clusterIdx];
+        const smallScale = Math.min(width, height) * cl.s;
+        particles[i].smallHeartCluster = clusterIdx;
+        particles[i].smallHeartX = cl.x + hx * r * smallScale;
+        particles[i].smallHeartY = cl.y + (hy - 1.5) * r * smallScale;
+
+        // 3D volumetric red shading
+        const lightBias = (-hx * 0.45 - hy * 0.55) / 18;
+        const red = Math.min(255, Math.max(155, Math.round(230 + lightBias * 30)));
+        const green = Math.min(115, Math.max(14, Math.round(32 + lightBias * 42)));
+        const blue = Math.min(130, Math.max(28, Math.round(56 + lightBias * 44)));
+        particles[i].heartColor = `rgb(${red}, ${green}, ${blue})`;
+        particles[i].heartRgb = [red, green, blue];
+      }
+    }
+
+    /**
+     * Samples the actual local image at full-screen cover width & height
+     */
+    function buildElementsFromImage(img) {
+      loadedImage = img;
+      sampleCanvas.width = width;
+      sampleCanvas.height = height;
+      sampleCtx.clearRect(0, 0, width, height);
+
+      // Cover the entire screen width and height edge-to-edge while preserving aspect ratio
+      const srcW = img.naturalWidth || img.width || 400;
+      const srcH = img.naturalHeight || img.height || 400;
+      const scale = Math.max(width / srcW, height / srcH);
+
+      const drawW = Math.ceil(srcW * scale);
+      const drawH = Math.ceil(srcH * scale);
+      const offsetX = Math.floor((width - drawW) / 2);
+      const offsetY = Math.floor((height - drawH) / 2);
+
+      sampleCtx.drawImage(img, offsetX, offsetY, drawW, drawH);
+
+      const imageData = sampleCtx.getImageData(0, 0, width, height).data;
+      const gap = isMobile ? 4 : 5;
+      const radius = isMobile ? 2.15 : 2.65;
+      const nextParticles = [];
+
+      for (let y = 0; y < height; y += gap) {
+        for (let x = 0; x < width; x += gap) {
+          const idx = (y * width + x) * 4;
+          const r = imageData[idx];
+          const g = imageData[idx + 1];
+          const b = imageData[idx + 2];
+          const a = imageData[idx + 3];
+
+          if (a < 40) continue;
+
+          // Lift near-black pixels slightly so dark hair/clothing remain visible on dark backdrop
+          const lift = r + g + b < 45 ? 16 : 0;
+          const color = `rgb(${Math.min(255, r + lift)}, ${Math.min(255, g + lift)}, ${Math.min(255, b + lift)})`;
+
+          nextParticles.push(new MorphElement(x, y, color, radius));
+        }
+      }
+
+      particles = nextParticles;
+      assignHeartTargets();
+      startCelebrationSequence();
+    }
+
+    /**
+     * Clears any active sequence timers
+     */
+    function clearSequenceTimers() {
+      for (let i = 0; i < phaseTimers.length; i++) {
+        clearTimeout(phaseTimers[i]);
+      }
+      phaseTimers = [];
+    }
+
+    /**
+     * Runs the complete 4-stage sequence (firecrackers completely removed):
+     * 1. 'birthday' (9.0s)     -> "Happy Birthday!" wish with bottom candles & background sky shots
+     * 2. 'small-hearts' (3.5s) -> Slowly transforms into floating small 3D hearts
+     * 3. 'heart-zoom' (3.8s)   -> Merges into central heart that slowly zooms in, then zooms out
+     * 4. 'image' (4.5s)        -> Slowly transforms into the full-screen real image
+     */
+    function startCelebrationSequence() {
+      clearSequenceTimers();
+      currentPhase = 'birthday';
+      phaseStartTime = performance.now();
+      skyShots = [];
+      sparks = [];
+
+      // Reset particle positions & hide them cleanly until the small-hearts phase starts
+      for (let i = 0; i < particles.length; i++) {
+        const spawnAngle = Math.random() * Math.PI * 2;
+        const spawnDist = Math.max(width, height) * (0.55 + Math.random() * 0.25);
+        particles[i].x = width / 2 + Math.cos(spawnAngle) * spawnDist;
+        particles[i].y = height / 2 + Math.sin(spawnAngle) * spawnDist;
+        particles[i].vx = 0;
+        particles[i].vy = 0;
+        particles[i].alpha = 0;
+      }
+
+      // Gentle opening sky shots in the outer background lanes during the birthday wish
+      skyShots.push(new SkyShot());
+      skyShots.push(new SkyShot());
+
+      // Phase 1: After 9.0s birthday wish completes, gather directly into small floating hearts
+      phaseTimers.push(
+        setTimeout(() => {
+          currentPhase = 'small-hearts';
+          phaseStartTime = performance.now();
+        }, 9000)
+      );
+
+      // Phase 2: After 3.5s small hearts (12.5s total), merge into central heart & zoom in -> zoom out
+      phaseTimers.push(
+        setTimeout(() => {
+          currentPhase = 'heart-zoom';
+          phaseStartTime = performance.now();
+        }, 12500)
+      );
+
+      // Phase 3: After 3.8s zoom in/out (16.3s total), slowly transform into the real full-screen image
+      phaseTimers.push(
+        setTimeout(() => {
+          currentPhase = 'image';
+          phaseStartTime = performance.now();
+        }, 16300)
+      );
+    }
+
+    /**
+     * Loads the local image first; falls back automatically if the local file is missing
+     */
+    function loadLocalImage() {
+      const img = new Image();
+      img.onload = () => buildElementsFromImage(img);
+      img.onerror = () => {
+        const fallback = new Image();
+        fallback.crossOrigin = 'Anonymous';
+        fallback.onload = () => buildElementsFromImage(fallback);
+        fallback.src = FALLBACK_DEMO_PHOTO;
+      };
+      img.src = LOCAL_IMAGE_PATH;
+    }
+
+    /**
+     * Resizes the canvas cleanly on desktop, tablet, and small mobile screens
+     */
+    function resizeCanvas() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = window.innerWidth;
+      height = window.innerHeight;
+      isMobile = width < 640;
+      isCompactScreen = width <= 390;
+      pointer.radius = isMobile ? 55 : 85;
+
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      initBackgroundHearts();
+      initCandles();
+      if (loadedImage) {
+        buildElementsFromImage(loadedImage);
+      }
+    }
+
+    /**
+     * Main 60fps animation loop
+     */
+    function animate(now) {
+      const elapsedMs = now - phaseStartTime;
+      ctx.clearRect(0, 0, width, height);
+
+      // 1. Draw small ambient floating hearts in the background
+      for (let i = 0; i < bgHearts.length; i++) {
+        bgHearts[i].update();
+        bgHearts[i].draw();
+      }
+
+      // 2. Spawn & update gentle background sky shots ONLY during the 9s 'birthday' phase
+      if (currentPhase === 'birthday') {
+        if (Math.random() < (isMobile ? 0.022 : 0.032) && skyShots.length < 3) {
+          skyShots.push(new SkyShot());
+        }
+      }
+
+      for (let i = skyShots.length - 1; i >= 0; i--) {
+        skyShots[i].update();
+        skyShots[i].draw();
+        if (skyShots[i].bloomed) {
+          skyShots.splice(i, 1);
+        }
+      }
+
+      for (let i = sparks.length - 1; i >= 0; i--) {
+        const s = sparks[i];
+        s.x += s.vx;
+        s.y += s.vy;
+        s.vy += s.gravity;
+        s.vx *= 0.985;
+        s.alpha -= s.decay;
+
+        if (s.alpha <= 0) {
+          sparks.splice(i, 1);
+          continue;
+        }
+
+        ctx.fillStyle = `rgba(${s.rgb[0]}, ${s.rgb[1]}, ${s.rgb[2]}, ${s.alpha})`;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 3. Draw Happy Birthday wish + glowing bottom candles during the 9s 'birthday' phase
+      if (currentPhase === 'birthday') {
+        drawBirthdayWishOverlay(elapsedMs);
+      }
+
+      // 4. Compute gentle floating & heartbeat motion for the heart phases
+      heartFloatClock += 0.04;
+      const floatOffsetX = Math.sin(heartFloatClock * 0.65) * (isMobile ? 5 : 8);
+      const floatOffsetY = Math.cos(heartFloatClock * 0.9) * (isMobile ? 7 : 11);
+      const beatScale = 1 + Math.sin(heartFloatClock * 1.8) * 0.038;
+
+      // Subtle rose ambient glow behind the central heart during 'heart-zoom'
+      if (currentPhase === 'heart-zoom') {
+        const glowRadius = Math.min(width, height) * 0.42;
+        const grad = ctx.createRadialGradient(
+          width / 2 + floatOffsetX,
+          height / 2 + floatOffsetY,
+          10,
+          width / 2 + floatOffsetX,
+          height / 2 + floatOffsetY,
+          glowRadius
+        );
+        grad.addColorStop(0, 'rgba(244, 63, 94, 0.22)');
+        grad.addColorStop(1, 'rgba(244, 63, 94, 0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, width, height);
+      }
+
+      // 5. Update & draw all vector morph elements
+      for (let i = 0; i < particles.length; i++) {
+        particles[i].update(floatOffsetX, floatOffsetY, beatScale, elapsedMs);
+        particles[i].draw();
+      }
+
+      requestAnimationFrame(animate);
+    }
+
+    // Mouse & Touch interactions (tap/click replays the full Birthday -> Small Hearts -> Zoom -> Image sequence)
+    canvas.addEventListener('mousemove', (e) => {
+      pointer.x = e.clientX;
+      pointer.y = e.clientY;
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+      pointer.x = -9999;
+      pointer.y = -9999;
+    });
+
+    canvas.addEventListener('click', () => {
+      if (currentPhase === 'image' && loadedImage) {
+        startCelebrationSequence();
+      }
+    });
+
+    canvas.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.touches.length > 0) {
+          pointer.x = e.touches[0].clientX;
+          pointer.y = e.touches[0].clientY;
+        }
+      },
+      { passive: true }
+    );
+
+    canvas.addEventListener(
+      'touchmove',
+      (e) => {
+        if (e.touches.length > 0) {
+          pointer.x = e.touches[0].clientX;
+          pointer.y = e.touches[0].clientY;
+        }
+      },
+      { passive: true }
+    );
+
+    canvas.addEventListener('touchend', () => {
+      pointer.x = -9999;
+      pointer.y = -9999;
+    });
+
+    // Debounced resize handler so mobile browser bar scroll doesn't reset the morph
+    let lastW = window.innerWidth;
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (Math.abs(window.innerWidth - lastW) > 15) {
+          lastW = window.innerWidth;
+          resizeCanvas();
+        }
+      }, 150);
+    });
+
+    // Boot immediately on page open
+    resizeCanvas();
+    loadLocalImage();
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>
